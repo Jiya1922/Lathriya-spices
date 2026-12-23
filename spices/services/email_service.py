@@ -118,10 +118,10 @@ def _send_dispatch_email_worker(order_id, tracking_number):
         return
 
     resend_api_key = getattr(settings, 'RESEND_API_KEY', '') or os.environ.get('RESEND_API_KEY', '').strip()
-    if not resend_api_key:
+    has_smtp = bool(getattr(settings, 'EMAIL_HOST_USER', '') and getattr(settings, 'EMAIL_HOST_PASSWORD', ''))
+    if not has_smtp and not resend_api_key:
         logger.warning(
-            f"[EMAIL_WARNING] RESEND_API_KEY not set. Cannot send dispatch email for Order #{order.id}. "
-            f"Please add RESEND_API_KEY in your .env file."
+            f"[EMAIL_WARNING] Neither Gmail SMTP nor RESEND_API_KEY is configured. Skipping dispatch email for Order #{order.id}."
         )
         return
 

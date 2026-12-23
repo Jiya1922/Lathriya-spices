@@ -1,6 +1,6 @@
 import os
 import logging
-from datetime import datetime
+from django.utils import timezone
 import boto3
 from botocore.exceptions import ClientError
 from django.conf import settings
@@ -52,7 +52,7 @@ def upload_receipt_to_supabase(file_data, payment_id, created_at=None):
     (receipt_path, receipt_url)
     """
     bucket_name = os.getenv('SUPABASE_RECEIPTS_BUCKET', 'payment-receipts').strip()
-    dt = created_at or datetime.now()
+    dt = created_at or timezone.now()
     year_str = dt.strftime('%Y')
     month_str = dt.strftime('%m')
 

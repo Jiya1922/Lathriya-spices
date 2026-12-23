@@ -1,6 +1,9 @@
+import logging
 from django.db import models
 from django.contrib.auth.models import User
 from django.core.validators import MinValueValidator, MaxValueValidator
+
+logger = logging.getLogger(__name__)
 
 class Category(models.Model):
     name = models.CharField(max_length=100)
@@ -27,21 +30,10 @@ class Category(models.Model):
                 return self.image_url
             return f"/static/{self.image_url}"
 
-        # Dynamic slug mapping to specific category spice images
-        slug_image_map = {
-            'cardamom': '/static/images/categries/cardmom.jpg',
-            'pepper': '/static/images/categries/pepper.jpg',
-            'black-pepper': '/static/images/categries/pepper.jpg',
-            'cloves': '/static/images/categries/cloves.jpg',
-            'nutmeg': '/static/images/categries/nutmeg.jpg',
-        }
-        if self.slug in slug_image_map:
-            return slug_image_map[self.slug]
-
-        # Fallback to first product's image in this category if available
-        first_product = self.products.first()
-        if first_product:
-            return first_product.get_image_url()
+        # Fallback to first product's image in this category using prefetched list if available
+        prefetched = list(self.products.all())
+        if prefetched:
+            return prefetched[0].get_image_url()
 
         return "/static/images/main_logo.png"
 
@@ -198,7 +190,9 @@ class ProductVariant(models.Model):
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
         if self.product_id:
-            total = sum(v.stock_quantity for v in self.product.variants.all())
+            total = ProductVariant.objects.filter(product_id=self.product_id).aggregate(
+                total=models.Sum('stock_quantity')
+            )['total'] or 0
             Product.objects.filter(pk=self.product_id).update(stock_quantity=total)
 
 
@@ -241,10 +235,12 @@ class Order(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING', db_index=True)
     tracking_number = models.CharField(max_length=100, blank=True, null=True, help_text="Courier / India Post Tracking Number provided by Admin")
     order_number = models.CharField(max_length=50, blank=True, null=True, unique=True, db_index=True, help_text="Unique non-sequential order reference e.g. LS-849201")
+    idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True, db_index=True, help_text="Client-provided idempotency key to prevent duplicate orders")
     
     razorpay_order_id = models.CharField(max_length=100, blank=True, null=True, db_index=True)
-    razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True, db_index=True)
+    razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True, unique=True, db_index=True)
     razorpay_signature = models.CharField(max_length=255, blank=True, null=True)
+    idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True, db_index=True)
 
     # Receipt Storage Credentials
     receipt_path = models.CharField(max_length=255, blank=True, null=True, help_text="Supabase storage path e.g. payment-receipts/2026/08/pay_123.pdf")
@@ -302,8 +298,9 @@ class Payment(models.Model):
     status = models.CharField(max_length=50, default='INITIATED', db_index=True)
     
     razorpay_order_id = models.CharField(max_length=100, blank=True, null=True, db_index=True)
-    razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True, db_index=True)
+    razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True, unique=True, db_index=True)
     razorpay_signature = models.CharField(max_length=255, blank=True, null=True)
+    idempotency_key = models.CharField(max_length=128, blank=True, null=True, unique=True, db_index=True)
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
@@ -469,7 +466,9 @@ def delete_order_receipt_on_delete(sender, instance, **kwargs):
 def sync_product_stock_on_variant_delete(sender, instance, **kwargs):
     """Recalculates product total stock when a variant is deleted."""
     if instance.product_id:
-        total = sum(v.stock_quantity for v in instance.product.variants.all())
+        total = ProductVariant.objects.filter(product_id=instance.product_id).aggregate(
+            total=models.Sum('stock_quantity')
+        )['total'] or 0
         Product.objects.filter(pk=instance.product_id).update(stock_quantity=total)
 
 

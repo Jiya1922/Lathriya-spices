@@ -46,3 +46,8 @@ Thumbs.db
 .agents/
 .gemini/
 .freebuff/
+
+# Next.js / Node.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/

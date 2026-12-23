@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 import dj_database_url
 
@@ -7,15 +8,20 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-lathriya-spices-secret-key-default')
+DEBUG = os.getenv('DEBUG', 'False').lower() in ('true', '1', 't')
 
-DEBUG = os.getenv('DEBUG', 'True').lower() in ('true', '1', 't')
+_raw_secret = os.getenv('SECRET_KEY', '').strip()
+if not DEBUG and (not _raw_secret or _raw_secret.startswith('django-insecure-')):
+    raise ImproperlyConfigured("SECRET_KEY must be set to a strong, non-default value when DEBUG=False.")
+SECRET_KEY = _raw_secret or 'django-insecure-dev-only-lathriya-spices-key'
 
 allowed_hosts_env = os.getenv('ALLOWED_HOSTS', '')
 if allowed_hosts_env:
     ALLOWED_HOSTS = [h.strip() for h in allowed_hosts_env.split(',') if h.strip()]
+elif DEBUG:
+    ALLOWED_HOSTS = ['localhost', '127.0.0.1', '[::1]', 'testserver']
 else:
-    ALLOWED_HOSTS = ['*']
+    ALLOWED_HOSTS = []
 
 for domain in ['.onrender.com', 'lathriya-spices.onrender.com', 'localhost', '127.0.0.1']:
     if domain not in ALLOWED_HOSTS:
@@ -25,13 +31,17 @@ if render_host := os.getenv('RENDER_EXTERNAL_HOSTNAME'):
     if render_host not in ALLOWED_HOSTS:
         ALLOWED_HOSTS.append(render_host)
 
-# Reverse Proxy & SSL Configuration (For Render, Heroku, Railway)
+SITE_DOMAIN = os.getenv('SITE_DOMAIN', 'lathriyaspices.com').strip()
+if SITE_DOMAIN and SITE_DOMAIN not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(SITE_DOMAIN)
+
+USE_HTTPS = os.getenv('USE_HTTPS', 'False' if DEBUG else 'True').lower() in ('true', '1', 't')
+
+# Reverse Proxy & SSL Configuration (For Render, Heroku, Railway, Nginx)
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 USE_X_FORWARDED_HOST = True
 USE_X_FORWARDED_PORT = True
-ACCOUNT_DEFAULT_HTTP_PROTOCOL = 'https' if not DEBUG else 'http'
-
-SITE_DOMAIN = os.getenv('SITE_DOMAIN', 'lathriyaspices.com').strip()
+ACCOUNT_DEFAULT_HTTP_PROTOCOL = 'https' if USE_HTTPS else 'http'
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -76,13 +86,17 @@ MIDDLEWARE.extend([
 ])
 
 # Security Settings
-SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'SAMEORIGIN'
 CSRF_COOKIE_HTTPONLY = False  # Must be False so frontend JS (AJAX cart, Razorpay verify) can read CSRF token
 SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_SAMESITE = 'Lax'
+if USE_HTTPS:
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SECURE_SSL_REDIRECT = os.getenv('SECURE_SSL_REDIRECT', 'True').lower() in ('true', '1', 't')
 
 ROOT_URLCONF = 'spices_project.urls'
 
@@ -97,7 +111,6 @@ TEMPLATES = [
                 'django.template.context_processors.request',
                 'django.contrib.auth.context_processors.auth',
                 'django.contrib.messages.context_processors.messages',
-                'spices.context_processors.cart_processor',
             ],
         },
     },
@@ -105,7 +118,7 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'spices_project.wsgi.application'
 
-# Database Configuration with Persistent Connection Pooling
+# Database Configuration with Pooler-Safe Connection Management
 DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
 DB_HOST = os.getenv('DB_HOST', '').strip()
 DB_USER = os.getenv('DB_USER', '').strip()
@@ -113,15 +126,25 @@ DB_PASSWORD = os.getenv('DB_PASSWORD', '').strip()
 DB_NAME = os.getenv('DB_NAME', 'postgres').strip()
 DB_PORT = os.getenv('DB_PORT', '6543').strip()
 
+_is_tx_pooler = (':6543' in DATABASE_URL) or (DB_PORT == '6543')
+_conn_max_age = int(os.getenv('DB_CONN_MAX_AGE', '0' if _is_tx_pooler else '60'))
+_db_options = {'connect_timeout': int(os.getenv('DB_CONNECT_TIMEOUT', '10'))}
+if os.getenv('DB_SSLMODE', '').strip():
+    _db_options['sslmode'] = os.getenv('DB_SSLMODE', '').strip()
+elif 'supabase.' in DATABASE_URL or 'supabase.' in DB_HOST:
+    _db_options['sslmode'] = 'require'
+
 if DATABASE_URL and 'your_supabase_db_password' not in DATABASE_URL:
     DATABASES = {
         'default': dj_database_url.config(
             default=DATABASE_URL,
-            conn_max_age=600,         # Reuse DB connection for 600s (10 mins)
-            conn_health_checks=True,   # Validate idle pooled connections
+            conn_max_age=_conn_max_age,
+            conn_health_checks=True,
         )
     }
-    DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = True  # Critical for Supabase transaction pooler (port 6543)
+    if DATABASES['default'].get('ENGINE') == 'django.db.backends.postgresql':
+        DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = _is_tx_pooler
+        DATABASES['default']['OPTIONS'] = {**DATABASES['default'].get('OPTIONS', {}), **_db_options}
 elif DB_HOST and DB_USER and DB_PASSWORD and 'your_supabase_db_password' not in DB_PASSWORD:
     DATABASES = {
         'default': {
@@ -131,9 +154,10 @@ elif DB_HOST and DB_USER and DB_PASSWORD and 'your_supabase_db_password' not in 
             'PASSWORD': DB_PASSWORD,
             'HOST': DB_HOST,
             'PORT': DB_PORT,
-            'CONN_MAX_AGE': 600,        # Connection pooling: 10 mins
-            'CONN_HEALTH_CHECKS': True,  # Connection health check
-            'DISABLE_SERVER_SIDE_CURSORS': True,  # Critical for Supabase transaction pooler (port 6543)
+            'CONN_MAX_AGE': _conn_max_age,
+            'CONN_HEALTH_CHECKS': True,
+            'DISABLE_SERVER_SIDE_CURSORS': _is_tx_pooler,
+            'OPTIONS': _db_options,
         }
     }
 else:
@@ -190,15 +214,15 @@ SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT = True
 SOCIALACCOUNT_STORE_TOKENS = False
 SOCIALACCOUNT_ADAPTER = 'spices.adapter.CustomSocialAccountAdapter'
 SILENCED_SYSTEM_CHECKS = ['account.W001']
-LOGIN_REDIRECT_URL = '/shop/'
+LOGIN_REDIRECT_URL = '/shop'
 
 LOGOUT_REDIRECT_URL = '/'
 LOGIN_URL = '/accounts/google/login/'
 SOCIALACCOUNT_LOGIN_ON_GET = True
 
 # Session & Cookie Security for OAuth HTTPS Redirects
-SESSION_COOKIE_SECURE = not DEBUG
-CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_SECURE = USE_HTTPS
+CSRF_COOKIE_SECURE = USE_HTTPS
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SAMESITE = 'Lax'
 
@@ -262,8 +286,12 @@ STORAGES = {
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 # Razorpay Keys
-RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '')
-RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '')
+RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '').strip()
+RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '').strip()
+RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '').strip()
+PAYMENT_TEST_BYPASS = os.getenv('PAYMENT_TEST_BYPASS', 'False').lower() in ('true', '1', 't')
+if PAYMENT_TEST_BYPASS and not DEBUG:
+    raise ImproperlyConfigured("PAYMENT_TEST_BYPASS cannot be enabled when DEBUG=False.")
 
 # Media Files & Supabase Storage Configuration (S3 Private Bucket Compatible)
 MEDIA_URL = '/media/'
@@ -295,7 +323,6 @@ if SUPABASE_STORAGE_S3_KEY_ID and SUPABASE_STORAGE_S3_SECRET_KEY and 'your_supab
     STORAGES["default"] = {
         "BACKEND": "storages.backends.s3boto3.S3Boto3Storage",
     }
-    DEFAULT_FILE_STORAGE = "storages.backends.s3boto3.S3Boto3Storage"
 
 # Dual Email Configuration (Gmail SMTP & Resend)
 EMAIL_PROVIDER = os.getenv('EMAIL_PROVIDER', 'smtp').strip().lower() # 'smtp' or 'resend'
@@ -312,5 +339,32 @@ DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', f'Lathriya Spices <{EMAIL_H
 # Resend API Configuration
 RESEND_API_KEY = os.getenv('RESEND_API_KEY', '').strip()
 RESEND_FROM_EMAIL = os.getenv('RESEND_FROM_EMAIL', 'Lathriya Spices <onboarding@resend.dev>').strip()
+
+# Storefront Metadata (Env-driven, never hardcoded in frontend)
+STORE_NAME = os.getenv('STORE_NAME', 'Lathriya Spices').strip()
+STORE_TAGLINE = os.getenv('STORE_TAGLINE', 'Single-origin spices sourced directly from the misty estates of Idukki, Kerala. Hand-graded for aroma, potency, and peak essential oils.').strip()
+STORE_EMAIL = os.getenv('STORE_EMAIL', os.getenv('EMAIL_HOST_USER', 'lathriyaspices@gmail.com')).strip()
+STORE_LOCATION = os.getenv('STORE_LOCATION', 'Idukki High Ranges, Kerala, India').strip()
+STORE_FSSAI_LICENSE = os.getenv('STORE_FSSAI_LICENSE', '21324123000456').strip()
+GOOGLE_LOGIN_PATH = os.getenv('GOOGLE_LOGIN_PATH', '/accounts/google/login/').strip()
+
+# Redis Cache Configuration (falls back to LocMemCache in local dev/unit tests)
+REDIS_URL = os.getenv('REDIS_URL', '').strip()
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': REDIS_URL,
+            'KEY_PREFIX': 'lathriya',
+            'TIMEOUT': 300,
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'lathriya-local',
+        }
+    }
 
 
